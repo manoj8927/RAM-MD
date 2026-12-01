@@ -220,46 +220,45 @@ async function startXeonBotInc() {
 
     XeonBotInc.serializeM = (m) => smsg(XeonBotInc, m, store)
 
-    // Handle pairing code
-    if (pairingCode && !XeonBotInc.authState.creds.registered) {
-        if (useMobile) throw new Error('Cannot use pairing code with mobile api')
-
-        let phoneNumber
-        if (!!global.phoneNumber) {
-            phoneNumber = global.phoneNumber
-        } else {
-            phoneNumber = await question(chalk.bgBlack(chalk.greenBright(`Please type your WhatsApp number 😍\nFormat: 6281376552730 (without + or spaces) : `)))
-        }
-
-        // Clean the phone number - remove any non-digit characters
-        phoneNumber = phoneNumber.replace(/[^0-9]/g, '')
-
-        // Validate the phone number using awesome-phonenumber
-        const pn = require('awesome-phonenumber');
-        if (!pn('+' + phoneNumber).isValid()) {
-            console.log(chalk.red('Invalid phone number. Please enter your full international number (e.g., 15551234567 for US, 447911123456 for UK, etc.) without + or spaces.'));
-            process.exit(1);
-        }
-
-        setTimeout(async () => {
-            try {
-                let code = await XeonBotInc.requestPairingCode(phoneNumber)
-                code = code?.match(/.{1,4}/g)?.join("-") || code
-                console.log(chalk.black(chalk.bgGreen(`Your Pairing Code : `)), chalk.black(chalk.white(code)))
-                console.log(chalk.yellow(`\nPlease enter this code in your WhatsApp app:\n1. Open WhatsApp\n2. Go to Settings > Linked Devices\n3. Tap "Link a Device"\n4. Enter the code shown above`))
-            } catch (error) {
-                console.error('Error requesting pairing code:', error)
-                console.log(chalk.red('Failed to get pairing code. Please check your phone number and try again.'))
+    // Request pairing only after the server provides a QR challenge.
+    let pairingRequested = false
+    let socketClosed = false
+    let reconnectScheduled = false
+    let pairingTimer
+    let pairingRetryCount = 0
+    const requestPair = async () => {
+        if (socketClosed || pairingRequested || state.creds.registered || !pairingCode) return
+        pairingRequested = true
+        try {
+            if (useMobile) throw new Error('Pairing requires WhatsApp Web mode')
+            const raw = global.phoneNumber || process.env.PHONE_NUMBER || await question('Enter WhatsApp number with country code: ')
+            const number = String(raw || '').replace(/[^0-9]/g, '')
+            if (!parsePhoneNumber('+' + number).isValid()) throw new Error('Invalid international phone number')
+            global.phoneNumber = number
+            if (socketClosed) return
+            let code = await XeonBotInc.requestPairingCode(number)
+            code = code?.match(/.{1,4}/g)?.join('-') || code
+            console.log(chalk.green('Your Pairing Code: ' + code))
+            console.log('WhatsApp > Linked Devices > Link a Device > Link with phone number instead')
+        } catch (error) {
+            console.error('Pairing failed:', error.message)
+            if (!socketClosed && !state.creds.registered && error.output?.statusCode === 428 && pairingRetryCount < 2) {
+                pairingRetryCount++
+                pairingTimer = setTimeout(() => {
+                    pairingRequested = false
+                    requestPair()
+                }, 5000)
             }
-        }, 3000)
+        }
     }
 
     // Connection handling
     XeonBotInc.ev.on('connection.update', async (s) => {
         const { connection, lastDisconnect, qr } = s
         
-        if (qr) {
-            console.log(chalk.yellow('📱 QR Code generated. Please scan with WhatsApp.'))
+        if (qr && !state.creds.registered) {
+            if (pairingCode) void requestPair()
+            else console.log(chalk.yellow('📱 QR Code generated. Please scan with WhatsApp.'))
         }
         
         if (connection === 'connecting') {
@@ -267,6 +266,7 @@ async function startXeonBotInc() {
         }
         
         if (connection == "open") {
+            clearTimeout(pairingTimer)
             console.log(chalk.magenta(` `))
             console.log(chalk.yellow(`🌿Connected to => ` + JSON.stringify(XeonBotInc.user, null, 2)))
 
@@ -300,6 +300,10 @@ async function startXeonBotInc() {
         }
         
         if (connection === 'close') {
+            socketClosed = true
+            clearTimeout(pairingTimer)
+            if (reconnectScheduled) return
+            reconnectScheduled = true
             const statusCode = lastDisconnect?.error?.output?.statusCode
             const errMsg = String(lastDisconnect?.error?.message || lastDisconnect?.error || '')
             const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401
