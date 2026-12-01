@@ -79,27 +79,42 @@ global.themeemoji = "•"
 const pairingCode = !!phoneNumber || process.argv.includes("--pairing-code")
 const useMobile = process.argv.includes("--mobile")
 
-// Only create readline interface if we're in an interactive environment
-const rl = process.stdin.isTTY ? readline.createInterface({ input: process.stdin, output: process.stdout }) : null
-const question = (text) => {
-    if (rl) {
-        return new Promise((resolve) => rl.question(text, resolve))
-    } else {
-        // In non-interactive environment, use ownerNumber from settings
-        return Promise.resolve(settings.ownerNumber || phoneNumber)
+// Pterodactyl stdin works even without a TTY.
+async function getPairingNumber() {
+    if (global.phoneNumber) return global.phoneNumber
+    let raw = process.env.PHONE_NUMBER
+    while (true) {
+        if (!raw) {
+            const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: false })
+            try {
+                raw = await new Promise((resolve, reject) => {
+                    rl.once('close', () => reject(new Error('Console input closed; set PHONE_NUMBER in Startup variables')))
+                    rl.question('Enter WhatsApp number with country code (91XXXXXXXXXX): ', resolve)
+                })
+            } finally { rl.close() }
+        }
+        const number = String(raw).replace(/[^0-9]/g, '')
+        try {
+            if (parsePhoneNumber('+' + number).isValid()) {
+                global.phoneNumber = number
+                return number
+            }
+        } catch {}
+        console.log('Invalid number. Try again with country code.')
+        raw = null
     }
 }
-
 
 async function startXeonBotInc() {
     try {
         let { version, isLatest } = await fetchLatestBaileysVersion()
         const { state, saveCreds } = await useMultiFileAuthState(`./session`)
+        if (pairingCode && !state.creds.registered) await getPairingNumber()
         const msgRetryCounterCache = new NodeCache()
 
         const XeonBotInc = makeWASocket({
             version,
-            logger: pino({ level: 'silent' }),
+            logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' }),
             printQRInTerminal: !pairingCode,
             browser: ["Ubuntu", "Chrome", "20.0.04"],
             auth: {
@@ -231,7 +246,7 @@ async function startXeonBotInc() {
         pairingRequested = true
         try {
             if (useMobile) throw new Error('Pairing requires WhatsApp Web mode')
-            const raw = global.phoneNumber || process.env.PHONE_NUMBER || await question('Enter WhatsApp number with country code: ')
+            const raw = global.phoneNumber
             const number = String(raw || '').replace(/[^0-9]/g, '')
             if (!parsePhoneNumber('+' + number).isValid()) throw new Error('Invalid international phone number')
             global.phoneNumber = number
@@ -313,7 +328,7 @@ async function startXeonBotInc() {
                 /conflict|replaced/i.test(errMsg)
             const shouldReconnect = !isLoggedOut && !isConflict
 
-            console.log(chalk.red(`Connection closed due to ${lastDisconnect?.error}, reconnecting ${shouldReconnect}`))
+            console.log(chalk.red(`Connection closed (status ${statusCode || 'unknown'}): ${errMsg}, reconnecting ${shouldReconnect}`))
 
             if (isConflict) {
                 // Another WhatsApp Web / bot instance took the session — do NOT wipe auth
